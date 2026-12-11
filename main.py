@@ -224,24 +224,15 @@ def notify_owner(o):
         f"{o['id']} no 2,3  → items 2 and 3 NOT available",
     ]
     content_sid = os.environ.get("TWILIO_CONTENT_SID")
-    if content_sid:
-        # Sandbox template with 2 variables (e.g. "Appointment Reminders").
-        # Template variables cannot contain newlines.
-        order_txt = "; ".join(f"{i['name']} {i['qty']}".strip() for i in items)
-        who = o["phone"].replace("web:", "")
-        try:
-            twilio.messages.create(
-                from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, content_sid=content_sid,
-                content_variables=json.dumps({
-                    "1": f"NEW ORDER #{o['id']}: {order_txt}",
-                    "2": f"{who}. Reply {o['id']} ok  OR  {o['id']} no 2,3",
-                }, ensure_ascii=False),
-            )
-        except Exception as e:
-            app.logger.warning("Template send with variables failed (%s); retrying without", e)
-            twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, content_sid=content_sid)
-    else:
+    try:
         twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, body="\n".join(lines))
+    except Exception as e:
+        if not content_sid:
+            raise
+        # Sandbox refused free text: send the template as a "new order" ping.
+        # The owner then sends "orders" to read the list (replies need no template).
+        app.logger.warning("Free-text send failed (%s); sending template ping", e)
+        twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, content_sid=content_sid)
 
 
 # ---------- WhatsApp: owner reply ----------
@@ -287,6 +278,16 @@ def whatsapp():
     if request.form.get("From") != OWNER_WHATSAPP:
         return customer_order(resp)
     body = request.form.get("Body", "").strip().lower()
+    if body in ("orders", "order", "list", "pending", "o"):
+        with db() as c:
+            rows = c.execute("SELECT * FROM orders WHERE status='pending' ORDER BY id DESC LIMIT 5").fetchall()
+        blocks = []
+        for r in rows:
+            its = "\n".join(f"{n}. {i['name']} {i['qty']}".strip() for n, i in enumerate(json.loads(r["items"]), 1))
+            blocks.append(f"Order #{r['id']} ({r['phone'].replace('web:', '')})\n{its}")
+        msg = "\n\n".join(blocks) + f"\n\nReply: {rows[0]['id']} ok   or   {rows[0]['id']} no 2,3" if rows else "No pending orders."
+        resp.message(msg)
+        return Response(str(resp), mimetype="text/xml")
     m = re.match(r"#?(\d+)\s*(ok|no)\s*([\d,\s]*)", body)
     if not m:
         resp.message("Format: '12 ok' or '12 no 2,3'")
