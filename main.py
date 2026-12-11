@@ -442,7 +442,7 @@ function showItems(items) {
 }
 function api(path, body) {
   var opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
-  return fetch(path, opt).then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); });
+  return fetch(path, opt).then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || ("http " + r.status)); return d; }); });
 }
 
 function say(text) {
@@ -539,7 +539,7 @@ $("callBtn").onclick = async function () {
     await say(s.say);
     await takeOrder();
   } catch (e) {
-    if (active) { setStatus(e.message === "mic" ? "Microphone blocked. Please allow the microphone." : UI[lang].err, false); }
+    if (active) { setStatus(e.message === "mic" ? "Microphone blocked. Please allow the microphone." : UI[lang].err + " (" + e.message + ")", false); }
     endCall(true);
   }
 };
@@ -589,7 +589,11 @@ def api_confirm():
         o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
     if not o:
         return jsonify(error="not found"), 404
-    notify_owner(o)
+    try:
+        notify_owner(o)
+    except Exception as e:
+        app.logger.exception("WhatsApp send failed")
+        return jsonify(error="WhatsApp: " + str(e)[:200]), 500
     return jsonify(say=T[o["lang"]]["saved_web"])
 
 
