@@ -123,7 +123,12 @@ def parse_order(text, lang):
             raw = data["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(raw[raw.index("["): raw.rindex("]") + 1])
         except Exception as e:  # fall back below
-            app.logger.warning("Gemini parse failed: %s", e)
+            detail = ""
+            try:
+                detail = e.read().decode()[:400]  # Google's error text
+            except Exception:
+                pass
+            app.logger.warning("Gemini parse failed: %s %s", e, detail)
     # Fallback: split on commas / 'and' / Tamil 'மற்றும்'
     parts = re.split(r",|\band\b|மற்றும்|\n", text)
     return [{"name": p.strip(), "qty": ""} for p in parts if p.strip()]
