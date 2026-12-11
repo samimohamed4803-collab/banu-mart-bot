@@ -1,260 +1,453 @@
 """
-Banu Mart - Tamil/English phone order bot
-Twilio Voice (call + speech) + Twilio WhatsApp (owner) + Claude (understanding)
+Supermarket Voice Order Bot (Tamil + English)
 
-Flow:
-1. Customer calls the virtual number -> picks Tamil/English -> speaks items.
-2. Bot reads the order back, customer confirms -> saved + sent to owner's WhatsApp.
-3. Owner replies in WhatsApp about out-of-stock items / alternatives.
-4. Bot calls the customer back (same language), explains, gets decision,
-   then tells the owner the customer's answer on WhatsApp.
+Flow
+1. Customer calls your Twilio number -> picks language (1 Tamil, 2 English).
+2. Customer speaks the order: "rice 1 kg, gold winner 1 litre 2".
+3. Bot parses it (Claude if ANTHROPIC_API_KEY set, else simple parser),
+   repeats it back, saves it, and sends a text report to the owner's WhatsApp.
+4. Owner replies on WhatsApp:
+      12 ok          -> everything available
+      12 no 2,3      -> items 2 and 3 are NOT available
+5. Bot calls the customer back and tells (in their language) what is
+   available / not available.
 """
 import json
 import os
 import re
 import sqlite3
 
-import anthropic
-from fastapi import FastAPI, Form
-from fastapi.responses import Response
+from flask import Flask, Response, request
 from twilio.rest import Client
 from twilio.twiml.messaging_response import MessagingResponse
 from twilio.twiml.voice_response import Gather, VoiceResponse
 
-STORE = "Banu Mart"
-BASE_URL = os.environ["BASE_URL"]                      # public https URL of this server
-VOICE_NUMBER = os.environ["TWILIO_VOICE_NUMBER"]       # your virtual number, +91...
-WA_FROM = os.environ["TWILIO_WHATSAPP_FROM"]           # whatsapp:+14155238886 (sandbox) or your sender
-OWNER_WA = os.environ["OWNER_WHATSAPP"]                # whatsapp:+91XXXXXXXXXX
-MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
+app = Flask(__name__)
 
-app = FastAPI()
-llm = anthropic.Anthropic()
-twilio = Client(os.environ["TWILIO_SID"], os.environ["TWILIO_TOKEN"])
+BASE_URL = os.environ["BASE_URL"].rstrip("/")  # public https URL (e.g. ngrok)
+OWNER_WHATSAPP = os.environ["OWNER_WHATSAPP"]  # e.g. whatsapp:+919876543210
+TWILIO_WHATSAPP = os.environ["TWILIO_WHATSAPP"]  # e.g. whatsapp:+14155238886
+TWILIO_VOICE_NUMBER = os.environ.get("TWILIO_VOICE_NUMBER", "")  # optional: only for phone calls
+SHOP_NAME = os.environ.get("SHOP_NAME", "Our Supermarket")
+DB = os.environ.get("DB_PATH", "orders.db")
 
-db = sqlite3.connect("orders.db", check_same_thread=False)
-db.execute(
-    "create table if not exists orders(id integer primary key autoincrement,"
-    " phone text, lang text, name text, items text, status text default 'pending',"
-    " unavailable text, outcome text)"
-)
-
-CALLS = {}  # CallSid -> session (in memory; use Redis if you run several workers)
+twilio = Client(os.environ["TWILIO_ACCOUNT_SID"], os.environ["TWILIO_AUTH_TOKEN"])
 
 LANG = {
-    "ta": {"stt": "ta-IN", "voice": "Google.ta-IN-Standard-A", "say": "ta-IN", "name": "Tamil"},
-    "en": {"stt": "en-IN", "voice": "Google.en-IN-Standard-A", "say": "en-IN", "name": "English"},
+    "ta": {"stt": "ta-IN", "tts": "ta-IN", "voice": "Google.ta-IN-Standard-A"},
+    "en": {"stt": "en-IN", "tts": "en-IN", "voice": "Google.en-IN-Standard-A"},
 }
-MSG = {
+
+# ---------- Spoken messages ----------
+T = {
     "ta": {
-        "hello": "வணக்கம்! Banu Mart-க்கு வரவேற்கிறோம். என்ன பொருட்கள் வேண்டும்?",
-        "again": "மன்னிக்கவும், சரியாகக் கேட்கவில்லை. தயவுசெய்து மீண்டும் சொல்லுங்கள்.",
-        "bye": "நன்றி. அழைப்பை முடிக்கிறேன். மீண்டும் அழைக்கவும்.",
+        "ask": "தயவுசெய்து உங்கள் பொருட்களின் பெயர் மற்றும் அளவைச் சொல்லுங்கள். உதாரணமாக, அரிசி ஒரு கிலோ, எண்ணெய் ஒரு லிட்டர்.",
+        "heard": "நீங்கள் சொன்னது:",
+        "confirm": "சரியா என்றால் ஒன்றை அழுத்தவும். மீண்டும் சொல்ல இரண்டை அழுத்தவும்.",
+        "saved": "நன்றி! உங்கள் ஆர்டர் கடைக்கு அனுப்பப்பட்டது. கடை உரிமையாளர் பார்த்தபின் உங்களை மீண்டும் அழைப்போம்.",
+        "saved_wa": "நன்றி! உங்கள் ஆர்டர் கடைக்கு அனுப்பப்பட்டது. கடை பார்த்தபின் இங்கேயே பதில் அனுப்புவோம்.",
+        "confirm_web": "சரியா என்றால் 'ஆம்' என்று சொல்லுங்கள். மீண்டும் சொல்ல 'இல்லை' என்று சொல்லுங்கள்.",
+        "saved_web": "நன்றி! உங்கள் ஆர்டர் கடைக்கு அனுப்பப்பட்டது. கடை பார்த்தபின் இந்தப் பக்கத்திலேயே பதில் சொல்வோம். தயவுசெய்து இந்தப் பக்கத்தை மூடாதீர்கள்.",
+        "noinput": "மன்னிக்கவும், எனக்குக் கேட்கவில்லை.",
+        "hello": "வணக்கம்! {shop} கடைக்கு வரவேற்கிறோம்.",
+        "cb_hello": "வணக்கம்! {shop} கடையிலிருந்து அழைக்கிறோம். உங்கள் ஆர்டர் எண் {id}.",
+        "cb_ok": "உங்கள் அனைத்து பொருட்களும் கிடைக்கின்றன.",
+        "cb_avail": "கிடைக்கும் பொருட்கள்:",
+        "cb_na": "மன்னிக்கவும், இந்த பொருட்கள் இப்போது கையிருப்பில் இல்லை:",
+        "cb_bye": "நன்றி! மீண்டும் வருக.",
     },
     "en": {
-        "hello": "Hello! Welcome to Banu Mart. What items would you like?",
-        "again": "Sorry, I could not hear you. Please say that again.",
-        "bye": "Thank you. Ending the call now. Please call again.",
+        "ask": "Please say the items and quantity. For example, rice one kilo, oil one litre.",
+        "heard": "I heard:",
+        "confirm": "Press 1 to confirm, or 2 to say it again.",
+        "saved": "Thank you! Your order has been sent to the shop. We will call you back shortly.",
+        "saved_wa": "Thank you! Your order was sent to the shop. We will reply here shortly.",
+        "confirm_web": "Say yes to confirm, or no to say it again.",
+        "saved_web": "Thank you! Your order was sent to the shop. We will tell you the answer on this page. Please do not close it.",
+        "noinput": "Sorry, I could not hear you.",
+        "hello": "Welcome to {shop}.",
+        "cb_hello": "Hello! This is {shop}. Your order number is {id}.",
+        "cb_ok": "All your items are available.",
+        "cb_avail": "Available items:",
+        "cb_na": "Sorry, these items are out of stock:",
+        "cb_bye": "Thank you! Please visit again.",
     },
 }
 
-# ---------------------------------------------------------------- prompts
-def order_prompt(lang):
-    return f"""You are the phone order assistant of {STORE}, a supermarket in Tamil Nadu.
-Speak ONLY in {LANG[lang]['name']} (for Tamil use Tamil script and simple spoken Tamil; product and brand names may stay in English).
-This is a phone call: keep every reply to 1-2 short sentences.
 
-Collect: the customer's name, then grocery items with quantity and unit (kg, g, litre, ml, packet, piece).
-- "Gold Winner 1 litre 2" means 2 x 1 litre -> qty=2, unit="1 litre".
-- Ask for the BRAND only when the item is rice. For every other item never ask for a brand (keep a brand only if the customer says it).
-- When the customer has nothing more to add, read the whole order back (name, each item with quantity) and ask them to confirm.
-- Set stage="done" only after the customer clearly confirms. If they correct something, update and read back again.
-
-Reply ONLY with JSON, nothing else:
-{{"reply": str, "stage": "collecting"|"confirming"|"done", "name": str|null,
- "items": [{{"item": str, "qty": number, "unit": str, "brand": str|null}}]}}
-"items" must always contain the full current list."""
+# ---------- DB ----------
+def db():
+    c = sqlite3.connect(DB)
+    c.row_factory = sqlite3.Row
+    return c
 
 
-def callback_prompt(lang, order):
-    return f"""You are the phone assistant of {STORE}, calling a customer back about their order.
-Speak ONLY in {LANG[lang]['name']} (Tamil script for Tamil), 1-2 short sentences per reply.
-Order: {json.dumps(order, ensure_ascii=False)}
-
-Tell the customer (by name) that these items are not available now: {order['unavailable']['items']}.
-Shop's note about what IS available / alternatives: {order['unavailable']['alternatives']}.
-Ask what they want: take the available items only, swap to an alternative, or cancel the order.
-When the customer has clearly decided, say a short thank-you and set stage="done".
-The first user message "(call connected)" only means the customer picked up: start speaking.
-
-Reply ONLY with JSON:
-{{"reply": str, "stage": "talking"|"done", "outcome": str|null}}
-"outcome" is a short ENGLISH summary of the customer's decision for the shop owner (only when done)."""
+def init_db():
+    with db() as c:
+        c.execute(
+            """CREATE TABLE IF NOT EXISTS orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            phone TEXT, lang TEXT, raw TEXT, items TEXT,
+            unavailable TEXT DEFAULT '[]', status TEXT DEFAULT 'pending')"""
+        )
 
 
-OWNER_PROMPT = """You read WhatsApp messages from a supermarket owner (English, Tamil or Tanglish) about pending customer orders.
-Work out which order the message is about (an order number like 12 or #12; if none is given, use the most recent pending order)
-and which items are NOT available, and any alternatives the owner mentions as available.
-Reply ONLY with JSON:
-{"order_id": int|null, "all_available": bool, "unavailable": [str], "alternatives": [str]}"""
+init_db()
 
 
-# ---------------------------------------------------------------- helpers
-def llm_json(system, messages):
-    r = llm.messages.create(model=MODEL, max_tokens=700, system=system, messages=messages)
-    text = r.content[0].text
-    return json.loads(re.search(r"\{.*\}", text, re.S).group(0))
+# ---------- Parsing ----------
+def parse_order(text, lang):
+    """Return list of {"name","qty"} from spoken text (Tamil/English/mixed)."""
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if key:
+        try:
+            import anthropic
 
-
-def xml(resp):
-    return Response(str(resp), media_type="application/xml")
-
-
-def listen(text, lang):
-    """Speak `text`, then listen for the customer's speech."""
-    L = LANG[lang]
-    vr = VoiceResponse()
-    g = Gather(input="speech", language=L["stt"], action=f"{BASE_URL}/voice/turn",
-               method="POST", speech_timeout="auto", timeout=6)
-    g.say(text, voice=L["voice"], language=L["say"])
-    vr.append(g)
-    vr.redirect(f"{BASE_URL}/voice/turn", method="POST")  # no speech heard
-    return vr
-
-
-def speak_and_hangup(text, lang):
-    L = LANG[lang]
-    vr = VoiceResponse()
-    vr.say(text, voice=L["voice"], language=L["say"])
-    vr.hangup()
-    return vr
-
-
-def to_wa(text, to=OWNER_WA):
-    twilio.messages.create(from_=WA_FROM, to=to, body=text)
+            msg = anthropic.Anthropic(api_key=key).messages.create(
+                model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
+                max_tokens=600,
+                messages=[{
+                    "role": "user",
+                    "content": (
+                        "Extract grocery items from this speech-to-text of a customer "
+                        "phone order (Tamil, English or mixed; may contain recognition "
+                        "errors). Brand names like 'Gold Winner' stay as is. "
+                        "A trailing bare number after a unit (e.g. 'gold winner 1 litre 2') "
+                        "means the count of that pack. Reply ONLY with a JSON list: "
+                        '[{"name": "<English name>", "qty": "<quantity with unit>"}]\n\n'
+                        f"Speech: {text}"
+                    ),
+                }],
+            )
+            raw = msg.content[0].text
+            return json.loads(raw[raw.index("["): raw.rindex("]") + 1])
+        except Exception as e:  # fall back below
+            app.logger.warning("Claude parse failed: %s", e)
+    # Fallback: split on commas / 'and' / Tamil 'மற்றும்'
+    parts = re.split(r",|\band\b|மற்றும்|\n", text)
+    return [{"name": p.strip(), "qty": ""} for p in parts if p.strip()]
 
 
 def fmt_items(items):
-    lines = []
-    for i, it in enumerate(items, 1):
-        brand = f" ({it['brand']})" if it.get("brand") else ""
-        lines.append(f"{i}. {it['item']}{brand} - {it['qty']} x {it['unit']}")
-    return "\n".join(lines)
+    return ", ".join(f"{i['name']} {i['qty']}".strip() for i in items)
 
 
-def load_order(order_id):
-    r = db.execute("select id,phone,lang,name,items,status,unavailable from orders where id=?",
-                   (order_id,)).fetchone()
-    if not r:
-        return None
-    return {"id": r[0], "phone": r[1], "lang": r[2], "name": r[3],
-            "items": json.loads(r[4]), "status": r[5],
-            "unavailable": json.loads(r[6]) if r[6] else None}
-
-
-# ---------------------------------------------------------------- customer calls
+# ---------- Voice: incoming call ----------
 @app.post("/voice/incoming")
 def incoming():
-    vr = VoiceResponse()
-    g = Gather(input="dtmf", num_digits=1, action=f"{BASE_URL}/voice/lang", timeout=6)
-    g.say("வணக்கம்! Banu Mart-க்கு வரவேற்கிறோம். தமிழுக்கு ஒன்றை அழுத்தவும்.",
-          voice=LANG["ta"]["voice"], language="ta-IN")
-    g.say("Welcome to Banu Mart. For English, press two.",
-          voice=LANG["en"]["voice"], language="en-IN")
-    vr.append(g)
-    vr.redirect(f"{BASE_URL}/voice/incoming", method="POST")
-    return xml(vr)
+    r = VoiceResponse()
+    g = Gather(num_digits=1, action="/voice/language", timeout=6)
+    g.say(T["ta"]["hello"].format(shop=SHOP_NAME) + " தமிழுக்கு ஒன்றை அழுத்தவும்.",
+          language="ta-IN", voice=LANG["ta"]["voice"])
+    g.say(f"For English, press 2.", language="en-IN", voice=LANG["en"]["voice"])
+    r.append(g)
+    r.redirect("/voice/incoming")
+    return Response(str(r), mimetype="text/xml")
 
 
-@app.post("/voice/lang")
-def choose_language(CallSid: str = Form(...), From: str = Form(...), Digits: str = Form("1")):
-    lang = "en" if Digits == "2" else "ta"
-    CALLS[CallSid] = {"kind": "new", "lang": lang, "phone": From, "history": [], "miss": 0}
-    return xml(listen(MSG[lang]["hello"], lang))
+@app.post("/voice/language")
+def language():
+    lang = "en" if request.form.get("Digits") == "2" else "ta"
+    return ask_order(lang)
 
 
-@app.post("/voice/callback")
-def callback_start(order_id: int, CallSid: str = Form(...)):
-    """Twilio hits this when the customer picks up our outbound call."""
-    order = load_order(order_id)
-    lang = order["lang"]
-    s = {"kind": "callback", "lang": lang, "order": order, "miss": 0,
-         "history": [{"role": "user", "content": "(call connected)"}]}
-    CALLS[CallSid] = s
-    out = llm_json(callback_prompt(lang, order), s["history"])
-    s["history"].append({"role": "assistant", "content": json.dumps(out, ensure_ascii=False)})
-    return xml(listen(out["reply"], lang))
+def ask_order(lang, prefix=""):
+    r = VoiceResponse()
+    g = Gather(input="speech", language=LANG[lang]["stt"], speech_timeout="auto",
+               action=f"/voice/order?lang={lang}", method="POST")
+    g.say(prefix + T[lang]["ask"], language=LANG[lang]["tts"], voice=LANG[lang]["voice"])
+    r.append(g)
+    r.say(T[lang]["noinput"], language=LANG[lang]["tts"], voice=LANG[lang]["voice"])
+    r.redirect(f"/voice/retry?lang={lang}")
+    return Response(str(r), mimetype="text/xml")
 
 
-@app.post("/voice/turn")
-def turn(CallSid: str = Form(...), SpeechResult: str = Form("")):
-    s = CALLS.get(CallSid)
-    if not s:
-        return xml(speak_and_hangup("Sorry, please call again.", "en"))
-    lang = s["lang"]
+@app.post("/voice/retry")
+def retry():
+    return ask_order(request.args.get("lang", "ta"))
 
-    if not SpeechResult:
-        s["miss"] += 1
-        if s["miss"] >= 3:
-            return xml(speak_and_hangup(MSG[lang]["bye"], lang))
-        return xml(listen(MSG[lang]["again"], lang))
-    s["miss"] = 0
 
-    s["history"].append({"role": "user", "content": SpeechResult})
-    system = order_prompt(lang) if s["kind"] == "new" else callback_prompt(lang, s["order"])
-    out = llm_json(system, s["history"])
-    s["history"].append({"role": "assistant", "content": json.dumps(out, ensure_ascii=False)})
-
-    if out["stage"] != "done":
-        return xml(listen(out["reply"], lang))
-
-    if s["kind"] == "new":  # order confirmed -> save + report to owner
-        cur = db.execute("insert into orders(phone,lang,name,items) values(?,?,?,?)",
-                         (s["phone"], lang, out["name"], json.dumps(out["items"], ensure_ascii=False)))
-        db.commit()
+@app.post("/voice/order")
+def order():
+    lang = request.args.get("lang", "ta")
+    speech = request.form.get("SpeechResult", "").strip()
+    if not speech:
+        return ask_order(lang, T[lang]["noinput"] + " ")
+    items = parse_order(speech, lang)
+    if not items:
+        return ask_order(lang, T[lang]["noinput"] + " ")
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO orders(phone,lang,raw,items,status) VALUES(?,?,?,?, 'draft')",
+            (request.form.get("From", ""), lang, speech, json.dumps(items, ensure_ascii=False)),
+        )
         oid = cur.lastrowid
-        to_wa(f"🛒 New order #{oid}\nName: {out['name']}\nPhone: {s['phone']}\n"
-              f"Language: {LANG[lang]['name']}\n\n{fmt_items(out['items'])}\n\n"
-              f"Reply with unavailable items, e.g. \"{oid} sugar illa, gold winner illa\". "
-              f"If everything is available reply \"{oid} all available\".")
-    else:  # callback finished -> tell owner the customer's decision
-        oid = s["order"]["id"]
-        db.execute("update orders set status='closed', outcome=? where id=?", (out["outcome"], oid))
-        db.commit()
-        to_wa(f"📞 Order #{oid} - customer decision:\n{out['outcome']}")
-
-    return xml(speak_and_hangup(out["reply"], lang))
+    r = VoiceResponse()
+    g = Gather(num_digits=1, action=f"/voice/confirm?lang={lang}&oid={oid}", timeout=6)
+    g.say(f"{T[lang]['heard']} {fmt_items(items)}. {T[lang]['confirm']}",
+          language=LANG[lang]["tts"], voice=LANG[lang]["voice"])
+    r.append(g)
+    r.redirect(f"/voice/retry?lang={lang}")
+    return Response(str(r), mimetype="text/xml")
 
 
-# ---------------------------------------------------------------- owner WhatsApp
+@app.post("/voice/confirm")
+def confirm():
+    lang = request.args.get("lang", "ta")
+    oid = int(request.args["oid"])
+    if request.form.get("Digits") != "1":
+        return ask_order(lang)
+    with db() as c:
+        c.execute("UPDATE orders SET status='pending' WHERE id=?", (oid,))
+        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    notify_owner(o)
+    r = VoiceResponse()
+    r.say(T[lang]["saved"], language=LANG[lang]["tts"], voice=LANG[lang]["voice"])
+    r.hangup()
+    return Response(str(r), mimetype="text/xml")
+
+
+def notify_owner(o):
+    items = json.loads(o["items"])
+    lines = [f"🛒 New order #{o['id']}", f"📞 {o['phone'].replace('web:', '🌐 web call ')}  ({'Tamil' if o['lang']=='ta' else 'English'})", ""]
+    lines += [f"{n}. {i['name']} {i['qty']}".strip() for n, i in enumerate(items, 1)]
+    lines += [
+        "",
+        "Reply:",
+        f"{o['id']} ok  → all available",
+        f"{o['id']} no 2,3  → items 2 and 3 NOT available",
+    ]
+    twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, body="\n".join(lines))
+
+
+# ---------- WhatsApp: owner reply ----------
+def result_text(lang, oid, items, na):
+    """Message telling the customer what is available / not available."""
+    t = T[lang]
+    na_names = {i["name"] for i in na}
+    avail = [i for i in items if i["name"] not in na_names]
+    parts = [t["cb_hello"].format(shop=SHOP_NAME, id=oid)]
+    if not na:
+        parts.append(t["cb_ok"])
+    else:
+        if avail:
+            parts.append(f"{t['cb_avail']} {fmt_items(avail)}.")
+        parts.append(f"{t['cb_na']} {fmt_items(na)}.")
+    parts.append(t["cb_bye"])
+    return " ".join(parts)
+
+
+def customer_order(resp):
+    """A customer sent their grocery list as a WhatsApp text."""
+    text = request.form.get("Body", "").strip()
+    sender = request.form.get("From", "")
+    lang = "ta" if re.search(r"[஀-௿]", text) else "en"
+    items = parse_order(text, lang) if text else []
+    if not items:
+        resp.message(T[lang]["ask"])
+        return Response(str(resp), mimetype="text/xml")
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO orders(phone,lang,raw,items,status) VALUES(?,?,?,?, 'pending')",
+            (sender, lang, text, json.dumps(items, ensure_ascii=False)),
+        )
+        o = c.execute("SELECT * FROM orders WHERE id=?", (cur.lastrowid,)).fetchone()
+    notify_owner(o)
+    resp.message(f"{T[lang]['heard']} {fmt_items(items)}\n{T[lang]['saved_wa']}")
+    return Response(str(resp), mimetype="text/xml")
+
+
 @app.post("/whatsapp/incoming")
-def owner_message(From: str = Form(...), Body: str = Form("")):
-    reply = MessagingResponse()
-    if From != OWNER_WA:  # only the owner can drive the bot
-        return xml(reply)
+def whatsapp():
+    resp = MessagingResponse()
+    if request.form.get("From") != OWNER_WHATSAPP:
+        return customer_order(resp)
+    body = request.form.get("Body", "").strip().lower()
+    m = re.match(r"#?(\d+)\s*(ok|no)\s*([\d,\s]*)", body)
+    if not m:
+        resp.message("Format: '12 ok' or '12 no 2,3'")
+        return Response(str(resp), mimetype="text/xml")
+    oid, verb, nums = int(m[1]), m[2], m[3]
+    with db() as c:
+        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        if not o:
+            resp.message(f"Order #{oid} not found.")
+            return Response(str(resp), mimetype="text/xml")
+        items = json.loads(o["items"])
+        na = []
+        if verb == "no":
+            idx = {int(x) for x in re.findall(r"\d+", nums)}
+            na = [i for n, i in enumerate(items, 1) if n in idx]
+            if not na:
+                resp.message("Tell item numbers, e.g. '%d no 2,3'" % oid)
+                return Response(str(resp), mimetype="text/xml")
+        c.execute("UPDATE orders SET unavailable=?, status='calling' WHERE id=?",
+                  (json.dumps(na, ensure_ascii=False), oid))
+    if o["phone"].startswith("whatsapp:"):
+        twilio.messages.create(from_=TWILIO_WHATSAPP, to=o["phone"],
+                               body=result_text(o["lang"], oid, items, na))
+        with db() as c:
+            c.execute("UPDATE orders SET status='done' WHERE id=?", (oid,))
+        resp.message(f"Reply sent to customer for order #{oid} ✅")
+    elif o["phone"].startswith("web:"):
+        with db() as c:
+            c.execute("UPDATE orders SET status='ready' WHERE id=?", (oid,))
+        resp.message(f"Answer for order #{oid} will be spoken on the customer's web call page ✅")
+    else:
+        twilio.calls.create(to=o["phone"], from_=TWILIO_VOICE_NUMBER, url=f"{BASE_URL}/voice/callback?oid={oid}")
+        resp.message(f"Calling customer for order #{oid} ✅")
+    return Response(str(resp), mimetype="text/xml")
 
-    pending = [load_order(r[0]) for r in db.execute(
-        "select id from orders where status='pending' order by id desc limit 5")]
-    out = llm_json(OWNER_PROMPT, [{"role": "user", "content":
-                   f"Pending orders: {json.dumps(pending, ensure_ascii=False)}\nOwner message: {Body}"}])
 
-    order = load_order(out["order_id"]) if out.get("order_id") else None
-    if not order or order["status"] != "pending":
-        reply.message("Order not found or already handled. Please include the order number.")
-        return xml(reply)
+# ---------- Voice: callback to customer ----------
+@app.post("/voice/callback")
+def callback():
+    oid = int(request.args["oid"])
+    with db() as c:
+        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        c.execute("UPDATE orders SET status='done' WHERE id=?", (oid,))
+    lang = o["lang"]
+    t = T[lang]
+    items = json.loads(o["items"])
+    na = json.loads(o["unavailable"])
+    na_names = {i["name"] for i in na}
+    avail = [i for i in items if i["name"] not in na_names]
+    parts = [t["cb_hello"].format(shop=SHOP_NAME, id=oid)]
+    if not na:
+        parts.append(t["cb_ok"])
+    else:
+        if avail:
+            parts.append(f"{t['cb_avail']} {fmt_items(avail)}.")
+        parts.append(f"{t['cb_na']} {fmt_items(na)}.")
+    parts.append(t["cb_bye"])
+    r = VoiceResponse()
+    r.say(" ".join(parts), language=LANG[lang]["tts"], voice=LANG[lang]["voice"])
+    r.hangup()
+    return Response(str(r), mimetype="text/xml")
 
-    if out["all_available"] or not out["unavailable"]:
-        db.execute("update orders set status='confirmed' where id=?", (order["id"],))
-        db.commit()
-        reply.message(f"Order #{order['id']} marked as available. Customer was not called.")
-        return xml(reply)
 
-    info = {"items": out["unavailable"], "alternatives": out["alternatives"]}
-    db.execute("update orders set status='callback', unavailable=? where id=?",
-               (json.dumps(info, ensure_ascii=False), order["id"]))
-    db.commit()
-    twilio.calls.create(to=order["phone"], from_=VOICE_NUMBER,
-                        url=f"{BASE_URL}/voice/callback?order_id={order['id']}", method="POST")
-    reply.message(f"Calling {order['name']} now about: {', '.join(out['unavailable'])}. "
-                  "I will message you their decision.")
-    return xml(reply)
+# ---------- Free browser call (works in Chrome, no phone number needed) ----------
+from flask import jsonify  # noqa: E402
+
+PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Call the shop</title>
+<style>
+  :root { --bg:#f6f7f4; --card:#fff; --ink:#1d2b22; --mute:#66756b; --green:#1f8f4e; --red:#c8382f; --line:#e1e5de; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111a14; --card:#1a261e; --ink:#eaf1ec; --mute:#97a79c; --green:#35b56d; --red:#e0584f; --line:#2b3a30; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui, sans-serif; }
+  main { max-width:480px; margin:0 auto; padding:20px 16px 40px; }
+  h1 { font-size:22px; margin:8px 0 2px; }
+  .sub { color:var(--mute); margin:0 0 18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px; margin-bottom:14px; }
+  label { display:block; font-size:14px; color:var(--mute); margin:10px 0 4px; }
+  input { width:100%; padding:12px; font-size:16px; border:1px solid var(--line); border-radius:10px; background:var(--bg); color:var(--ink); }
+  .langs { display:flex; gap:10px; }
+  .langs button { flex:1; padding:12px; font-size:17px; border-radius:10px; border:2px solid var(--line); background:var(--bg); color:var(--ink); }
+  .langs button.on { border-color:var(--green); font-weight:600; }
+  .call { width:100%; padding:18px; font-size:20px; font-weight:600; border:0; border-radius:14px; background:var(--green); color:#fff; }
+  .call.end { background:var(--red); }
+  .status { text-align:center; font-size:18px; font-weight:600; min-height:28px; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--mute); margin-right:8px; }
+  .dot.live { background:var(--green); animation:pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity:.3; } }
+  .log p { margin:6px 0; padding:8px 12px; border-radius:12px; max-width:90%; }
+  .log .bot { background:var(--bg); border:1px solid var(--line); }
+  .log .you { background:var(--green); color:#fff; margin-left:auto; }
+  .row { display:flex; gap:10px; margin-top:10px; }
+  .row button { flex:1; padding:14px; font-size:17px; border-radius:10px; border:0; color:#fff; }
+  #yesBtn { background:var(--green); } #noBtn { background:var(--mute); }
+  ul { padding-left:20px; margin:6px 0; }
+  .hide { display:none; }
+  .note { font-size:13px; color:var(--mute); text-align:center; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Call the shop</h1>
+  <p class="sub" id="sub">Speak your grocery order. Free, in your browser.</p>
+
+  <div class="card" id="setup">
+    <div class="langs">
+      <button id="lta" class="on">தமிழ்</button>
+      <button id="len">English</button>
+    </div>
+    <label for="name">Name / பெயர்</label>
+    <input id="name" autocomplete="name">
+    <label for="phone">Phone number / தொலைபேசி எண்</label>
+    <input id="phone" type="tel" inputmode="tel" placeholder="+91" autocomplete="tel">
+  </div>
+
+  <button class="call" id="callBtn">📞 Call / அழைக்க</button>
+
+  <div class="card hide" id="live">
+    <div class="status"><span class="dot" id="dot"></span><span id="status"></span></div>
+    <div class="log" id="log"></div>
+    <div id="items"></div>
+    <div class="row hide" id="choice">
+      <button id="yesBtn">✔ Confirm / சரி</button>
+      <button id="noBtn">✖ Again / மீண்டும்</button>
+    </div>
+  </div>
+  <p class="note">Use Chrome and allow the microphone. Keep this page open until the shop replies.</p>
+</main>
+
+<script>
+var lang = "ta", oid = null, rec = null, choice = null, poll = null, active = false;
+var $ = function (id) { return document.getElementById(id); };
+var UI = {
+  ta: { call: "📞 அழைக்க", end: "⛔ முடிக்க", connect: "இணைக்கிறது…", listen: "கேட்கிறேன்… பேசுங்கள்", speak: "பேசுகிறது…",
+        wait: "கடை பதிலுக்காக காத்திருக்கிறது…", noinput: "மன்னிக்கவும், எனக்குக் கேட்கவில்லை. மீண்டும் சொல்லுங்கள்.",
+        again: "சரி, மீண்டும் உங்கள் ஆர்டரைச் சொல்லுங்கள்.", unsupported: "Chrome உலாவியில் திறக்கவும்.",
+        done: "முடிந்தது", err: "பிழை. மீண்டும் முயற்சிக்கவும்.", sub: "உங்கள் ஆர்டரைப் பேசிச் சொல்லுங்கள். இலவசம்." },
+  en: { call: "📞 Call", end: "⛔ End", connect: "Connecting…", listen: "Listening… please speak", speak: "Speaking…",
+        wait: "Waiting for the shop to reply…", noinput: "Sorry, I could not hear you. Please say it again.",
+        again: "Okay, please say your order again.", unsupported: "Please open this page in Chrome.",
+        done: "Done", err: "Error. Please try again.", sub: "Speak your grocery order. Free, in your browser." }
+};
+var YES = /\b(yes|yeah|yep|ok|okay|correct|confirm|right)\b|ஆம்|ஆமாம்|ஆமா|சரி|ஓகே|உறுதி/i;
+var NO = /\b(no|nope|wrong|again)\b|இல்லை|வேண்டாம்|தவறு/i;
+
+function setLang(l) {
+  lang = l;
+  $("lta").className = l === "ta" ? "on" : "";
+  $("len").className = l === "en" ? "on" : "";
+  $("sub").textContent = UI[l].sub;
+  if (!active) $("callBtn").textContent = UI[l].call;
+}
+$("lta").onclick = function () { setLang("ta"); };
+$("len").onclick = function () { setLang("en"); };
+
+function setStatus(t, live) { $("status").textContent = t; $("dot").className = "dot" + (live ? " live" : ""); }
+function addLog(who, text) {
+  var p = document.createElement("p"); p.className = who; p.textContent = text;
+  $("log").appendChild(p); p.scrollIntoView({ block: "nearest" });
+}
+function showItems(items) {
+  var h = "<ul>";
+  items.forEach(function (i) { var li = document.createElement("li"); li.textContent = (i.name + " " + (i.qty || "")).trim(); h += li.outerHTML; });
+  $("items").innerHTML = h + "</ul>";
+}
+function api(path, body) {
+  var opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  return fetch(path, opt).then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); });
+}
+
+function say(text) {
+  addLog("bot", text);
+  setStatus(UI[lang].speak, true);
+  return new Promise(function (resolve) {
+    if (!window.speechSynthesis) { resolve(); return; }
+    speechSynthesis.cancel();
+    var u = new SpeechSynthesisUtterance(text);
+    u.lang = lang === "ta" ? "ta-IN" : "en-IN";
+    var v = speechSynthesis.getVoices().filter(function (x) { return x.lang.replace("_", "-") === u.lang; })[0];
+    if (v) u.voice = v;
+    var finished = false;
+    function fin() { if (!finished) { fi
