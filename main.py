@@ -450,4 +450,154 @@ function say(text) {
     var v = speechSynthesis.getVoices().filter(function (x) { return x.lang.replace("_", "-") === u.lang; })[0];
     if (v) u.voice = v;
     var finished = false;
-    function fin() { if (!finished) { fi
+    function fin() { if (!finished) { finished = true; resolve(); } }
+    u.onend = fin; u.onerror = fin;
+    setTimeout(fin, 25000);
+    speechSynthesis.speak(u);
+  });
+}
+function stopRec() { if (rec) { try { rec.abort(); } catch (e) {} rec = null; } }
+function listen() {
+  setStatus(UI[lang].listen, true);
+  return new Promise(function (resolve, reject) {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { reject(new Error("nosr")); return; }
+    var r = new SR(); rec = r;
+    r.lang = lang === "ta" ? "ta-IN" : "en-IN";
+    r.interimResults = false; r.maxAlternatives = 1;
+    r.onresult = function (e) { resolve(e.results[0][0].transcript); };
+    r.onerror = function (e) { if (e.error === "not-allowed" || e.error === "service-not-allowed") reject(new Error("mic")); else resolve(""); };
+    r.onend = function () { resolve(""); };
+    r.start();
+  });
+}
+function waitChoice() {
+  $("choice").className = "row";
+  return new Promise(function (resolve) {
+    var me = function (v) { if (choice === me) { choice = null; stopRec(); resolve(v); } };
+    choice = me;
+    listen().then(function (t) { me(YES.test(t) ? "yes" : NO.test(t) ? "no" : "unclear"); }).catch(function () { me("unclear"); });
+  }).then(function (v) { $("choice").className = "row hide"; return v; });
+}
+$("yesBtn").onclick = function () { if (choice) choice("yes"); };
+$("noBtn").onclick = function () { if (choice) choice("no"); };
+
+async function takeOrder() {
+  for (var tries = 0; tries < 4 && active; tries++) {
+    var text = await listen();
+    if (!active) return;
+    if (!text) { await say(UI[lang].noinput); continue; }
+    addLog("you", text);
+    var o = await api("/api/order", { text: text, lang: lang, name: $("name").value, phone: $("phone").value });
+    oid = o.oid; showItems(o.items);
+    await say(o.say);
+    var ans = await waitChoice();
+    if (!active) return;
+    if (ans === "yes") { await confirmOrder(); return; }
+    $("items").innerHTML = "";
+    await say(UI[lang].again);
+  }
+  if (active) endCall();
+}
+async function confirmOrder() {
+  var c = await api("/api/confirm", { oid: oid });
+  await say(c.say);
+  setStatus(UI[lang].wait, true);
+  poll = setInterval(async function () {
+    try {
+      var s = await api("/api/status?oid=" + oid);
+      if (s.ready) { clearInterval(poll); poll = null; await say(s.text); setStatus(UI[lang].done, false); endCall(true); }
+    } catch (e) {}
+  }, 4000);
+}
+function endCall(keepLog) {
+  active = false; choice = null; stopRec();
+  if (window.speechSynthesis) speechSynthesis.cancel();
+  if (poll) { clearInterval(poll); poll = null; }
+  $("callBtn").className = "call"; $("callBtn").textContent = UI[lang].call;
+  $("setup").className = "card";
+  $("choice").className = "row hide";
+  if (!keepLog) setStatus("", false);
+}
+$("callBtn").onclick = async function () {
+  if (active) { endCall(); return; }
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { alert(UI[lang].unsupported); return; }
+  active = true; oid = null;
+  $("log").innerHTML = ""; $("items").innerHTML = ""; $("live").className = "card";
+  $("callBtn").className = "call end"; $("callBtn").textContent = UI[lang].end;
+  $("setup").className = "card hide";
+  setStatus(UI[lang].connect, true);
+  try {
+    var s = await api("/api/start?lang=" + lang);
+    await say(s.say);
+    await takeOrder();
+  } catch (e) {
+    if (active) { setStatus(e.message === "mic" ? "Microphone blocked. Please allow the microphone." : UI[lang].err, false); }
+    endCall(true);
+  }
+};
+if (window.speechSynthesis) speechSynthesis.getVoices();
+setLang("ta");
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/")
+def home():
+    return Response(PAGE, mimetype="text/html")
+
+
+@app.get("/api/start")
+def api_start():
+    lang = "en" if request.args.get("lang") == "en" else "ta"
+    return jsonify(say=T[lang]["hello"].format(shop=SHOP_NAME) + " " + T[lang]["ask"])
+
+
+@app.post("/api/order")
+def api_order():
+    d = request.get_json(force=True)
+    lang = "en" if d.get("lang") == "en" else "ta"
+    text = (d.get("text") or "").strip()
+    items = parse_order(text, lang) if text else []
+    if not items:
+        return jsonify(error="empty"), 400
+    who = " ".join(x for x in [(d.get("name") or "").strip(), (d.get("phone") or "").strip()] if x) or "unknown"
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO orders(phone,lang,raw,items,status) VALUES(?,?,?,?, 'draft')",
+            ("web:" + who, lang, text, json.dumps(items, ensure_ascii=False)),
+        )
+        oid = cur.lastrowid
+    say = f"{T[lang]['heard']} {fmt_items(items)}. {T[lang]['confirm_web']}"
+    return jsonify(oid=oid, items=items, say=say)
+
+
+@app.post("/api/confirm")
+def api_confirm():
+    oid = int(request.get_json(force=True)["oid"])
+    with db() as c:
+        c.execute("UPDATE orders SET status='pending' WHERE id=? AND status='draft'", (oid,))
+        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    if not o:
+        return jsonify(error="not found"), 404
+    notify_owner(o)
+    return jsonify(say=T[o["lang"]]["saved_web"])
+
+
+@app.get("/api/status")
+def api_status():
+    oid = int(request.args["oid"])
+    with db() as c:
+        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        if not o or o["status"] != "ready":
+            return jsonify(ready=False)
+        c.execute("UPDATE orders SET status='done' WHERE id=?", (oid,))
+    text = result_text(o["lang"], oid, json.loads(o["items"]), json.loads(o["unavailable"]))
+    return jsonify(ready=True, text=text)
+
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
