@@ -223,7 +223,25 @@ def notify_owner(o):
         f"{o['id']} ok  → all available",
         f"{o['id']} no 2,3  → items 2 and 3 NOT available",
     ]
-    twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, body="\n".join(lines))
+    content_sid = os.environ.get("TWILIO_CONTENT_SID")
+    if content_sid:
+        # Sandbox template with 2 variables (e.g. "Appointment Reminders").
+        # Template variables cannot contain newlines.
+        order_txt = "; ".join(f"{i['name']} {i['qty']}".strip() for i in items)
+        who = o["phone"].replace("web:", "")
+        try:
+            twilio.messages.create(
+                from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, content_sid=content_sid,
+                content_variables=json.dumps({
+                    "1": f"NEW ORDER #{o['id']}: {order_txt}",
+                    "2": f"{who}. Reply {o['id']} ok  OR  {o['id']} no 2,3",
+                }, ensure_ascii=False),
+            )
+        except Exception as e:
+            app.logger.warning("Template send with variables failed (%s); retrying without", e)
+            twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, content_sid=content_sid)
+    else:
+        twilio.messages.create(from_=TWILIO_WHATSAPP, to=OWNER_WHATSAPP, body="\n".join(lines))
 
 
 # ---------- WhatsApp: owner reply ----------
