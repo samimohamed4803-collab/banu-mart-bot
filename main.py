@@ -4,7 +4,7 @@ Supermarket Voice Order Bot (Tamil + English)
 Flow
 1. Customer calls your Twilio number -> picks language (1 Tamil, 2 English).
 2. Customer speaks the order: "rice 1 kg, gold winner 1 litre 2".
-3. Bot parses it (Claude if ANTHROPIC_API_KEY set, else simple parser),
+3. Bot parses it (Gemini if GEMINI_API_KEY set, else simple parser),
    repeats it back, saves it, and sends a text report to the owner's WhatsApp.
 4. Owner replies on WhatsApp:
       12 ok          -> everything available
@@ -98,31 +98,32 @@ init_db()
 # ---------- Parsing ----------
 def parse_order(text, lang):
     """Return list of {"name","qty"} from spoken text (Tamil/English/mixed)."""
-    key = os.environ.get("ANTHROPIC_API_KEY")
+    key = os.environ.get("GEMINI_API_KEY")
     if key:
         try:
-            import anthropic
+            import urllib.request
 
-            msg = anthropic.Anthropic(api_key=key).messages.create(
-                model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5-5"),
-                max_tokens=600,
-                messages=[{
-                    "role": "user",
-                    "content": (
-                        "Extract grocery items from this speech-to-text of a customer "
-                        "phone order (Tamil, English or mixed; may contain recognition "
-                        "errors). Brand names like 'Gold Winner' stay as is. "
-                        "A trailing bare number after a unit (e.g. 'gold winner 1 litre 2') "
-                        "means the count of that pack. Reply ONLY with a JSON list: "
-                        '[{"name": "<English name>", "qty": "<quantity with unit>"}]\n\n'
-                        f"Speech: {text}"
-                    ),
-                }],
+            model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+            prompt = (
+                "Extract grocery items from this speech-to-text of a customer "
+                "phone order (Tamil, English or mixed; may contain recognition "
+                "errors). Brand names like 'Gold Winner' stay as is. "
+                "A trailing bare number after a unit (e.g. 'gold winner 1 litre 2') "
+                "means the count of that pack. Reply ONLY with a JSON list: "
+                '[{"name": "<English name>", "qty": "<quantity with unit>"}]\n\n'
+                f"Speech: {text}"
             )
-            raw = msg.content[0].text
+            req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                data=json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode(),
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
+            )
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.load(resp)
+            raw = data["candidates"][0]["content"]["parts"][0]["text"]
             return json.loads(raw[raw.index("["): raw.rindex("]") + 1])
         except Exception as e:  # fall back below
-            app.logger.warning("Claude parse failed: %s", e)
+            app.logger.warning("Gemini parse failed: %s", e)
     # Fallback: split on commas / 'and' / Tamil 'மற்றும்'
     parts = re.split(r",|\band\b|மற்றும்|\n", text)
     return [{"name": p.strip(), "qty": ""} for p in parts if p.strip()]
