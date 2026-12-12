@@ -628,5 +628,84 @@ def api_status():
     return jsonify(ready=True, text=text)
 
 
+# ---------- Owner page: answer orders in the browser (no WhatsApp reply needed) ----------
+import html as _html
+from urllib.parse import quote as _quote
+
+OWNER_KEY = os.environ.get("OWNER_KEY", "")
+
+
+def _owner_ok():
+    return (not OWNER_KEY) or request.values.get("key") == OWNER_KEY
+
+
+def finish_order(oid, na_nums):
+    with db() as c:
+        o = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+        if not o:
+            return False
+        items = json.loads(o["items"])
+        na = [i for n, i in enumerate(items, 1) if n in na_nums]
+        c.execute("UPDATE orders SET unavailable=?, status='calling' WHERE id=?",
+                  (json.dumps(na, ensure_ascii=False), oid))
+    status = "calling"
+    if o["phone"].startswith("whatsapp:"):
+        twilio.messages.create(from_=TWILIO_WHATSAPP, to=o["phone"],
+                               body=result_text(o["lang"], oid, items, na))
+        status = "done"
+    elif o["phone"].startswith("web:"):
+        status = "ready"  # the customer's web page picks this up within ~4 seconds
+    else:
+        twilio.calls.create(to=o["phone"], from_=TWILIO_VOICE_NUMBER,
+                            url=f"{BASE_URL}/voice/callback?oid={oid}")
+    with db() as c:
+        c.execute("UPDATE orders SET status=? WHERE id=?", (status, oid))
+    return True
+
+
+@app.get("/owner")
+def owner_page():
+    if not _owner_ok():
+        return "Wrong key", 403
+    esc = _html.escape
+    key = request.args.get("key", "")
+    with db() as c:
+        rows = c.execute("SELECT * FROM orders WHERE status='pending' ORDER BY id DESC LIMIT 20").fetchall()
+    h = ["<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+         "<title>Orders</title><style>body{font:17px system-ui;margin:12px;background:#f6f7f4}"
+         "form{background:#fff;border:1px solid #ddd;border-radius:12px;padding:12px;margin:10px 0}"
+         "label{display:block;padding:6px 0}button{width:100%;padding:14px;font-size:18px;background:#1f8f4e;"
+         "color:#fff;border:0;border-radius:10px;margin-top:8px}</style>"
+         f"<h2>Pending orders</h2><p><a href='/owner?key={_quote(key)}'>Refresh</a></p>"]
+    if not rows:
+        h.append("<p>No pending orders.</p>")
+    for r in rows:
+        h.append(f"<form method=post action='/owner/reply'><b>Order #{r['id']}</b> "
+                 f"{esc(r['phone'].replace('web:', ''))}"
+                 f"<input type=hidden name=oid value='{r['id']}'>"
+                 f"<input type=hidden name=key value='{esc(key)}'>")
+        for n, i in enumerate(json.loads(r["items"]), 1):
+            name = esc(f"{i.get('name', '')} {i.get('qty', '')}".strip())
+            h.append(f"<label><input type=checkbox name=na value='{n}'> {n}. {name}</label>")
+        h.append("<small>Tick = NOT available. Leave empty if everything is available.</small>"
+                 "<button>Send reply to customer</button></form>")
+    return Response("".join(h), mimetype="text/html")
+
+
+@app.post("/owner/reply")
+def owner_reply():
+    if not _owner_ok():
+        return "Wrong key", 403
+    oid = int(request.form["oid"])
+    na = {int(x) for x in request.form.getlist("na")}
+    ok = finish_order(oid, na)
+    key = _quote(request.form.get("key", ""))
+    msg = f"Order #{oid} replied ✅" if ok else f"Order #{oid} not found"
+    return Response("<meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<p style='font:20px system-ui;margin:20px'>{msg}</p>"
+                    f"<p style='font:18px system-ui;margin:20px'><a href='/owner?key={key}'>Back to orders</a></p>",
+                    mimetype="text/html")
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
